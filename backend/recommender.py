@@ -13,6 +13,7 @@ from typing import Any
 
 from rapidfuzz import fuzz
 
+from backend import genre_styles
 from backend.llm_client import LLMClient, LLMResponse
 from backend.models import (
     AlbumCandidate,
@@ -417,11 +418,13 @@ class RecommendationPipeline:
         prompt: str,
         available_genres: list[str],
         available_decades: list[str],
+        style_lines: list[str] | None = None,
     ) -> dict:
         """Analyze a prompt and suggest relevant genre/decade filters.
 
-        Returns dict with 'genres', 'decades', and 'reasoning' keys.
-        Validates against available lists; falls back to all-available if empty.
+        style_lines: Plex styles by genre (genre_styles.choices), so the AI can narrow a genre.
+        Returns dict with 'genres', 'decades', 'styles' (raw style names) and 'reasoning' keys.
+        Validates genres and decades against available lists; falls back to all-available if empty.
         """
         system = (
             "You are a music librarian helping pre-select filters for an album recommendation.\n"
@@ -433,14 +436,18 @@ class RecommendationPipeline:
             "- For specific genre/era prompts: select narrowly.\n"
             "- When in doubt, include rather than exclude.\n"
             "- If no time period mentioned: select ALL decades.\n"
-            "Return JSON: { \"genres\": [...], \"decades\": [...], \"reasoning\": \"...\" }"
+            + (genre_styles.PROMPT_RULE + "\n" if style_lines else "")
+            + "Return JSON: { \"genres\": [...], \"decades\": [...], "
+            + ("\"styles\": [...], " if style_lines else "")
+            + "\"reasoning\": \"...\" }"
         )
 
         user_prompt = (
             f"User wants: \"{prompt}\"\n\n"
             f"Available genres: {', '.join(available_genres)}\n\n"
             f"Available decades: {', '.join(available_decades)}\n\n"
-            f"Which genres and decades are relevant?"
+            + (f"Available styles (subgenres) by genre:\n{chr(10).join(style_lines)}\n\n" if style_lines else "")
+            + "Which genres and decades are relevant?"
         )
 
         response = self.llm_client.generate(user_prompt, system)
@@ -463,6 +470,7 @@ class RecommendationPipeline:
         return {
             "genres": genres,
             "decades": decades,
+            "styles": raw.get("styles") if style_lines else [],
             "reasoning": raw.get("reasoning", ""),
             "token_count": response.total_tokens,
             "estimated_cost": response.estimated_cost(),

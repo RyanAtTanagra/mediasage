@@ -127,8 +127,11 @@ def _get_tracks_from_cache_or_plex(
     artists: list[str] | None = None,
     exclude_artists: list[str] | None = None,
     include_untagged: bool = False,
+    styles: dict | None = None,
 ) -> list[Track]:
     """Get tracks from cache if available, otherwise from the media server.
+
+    Styles only filter the cache; the media server path ignores them.
 
     Returns:
         List of Track objects
@@ -148,6 +151,7 @@ def _get_tracks_from_cache_or_plex(
             artists=artists,
             exclude_artists=exclude_artists,
             include_untagged=include_untagged,
+            styles=styles,
         )
         return [_cached_track_to_model(t) for t in cached_tracks]
 
@@ -194,6 +198,7 @@ def generate_playlist_stream(
     artists: list[str] | None = None,
     exclude_artists: list[str] | None = None,
     include_untagged: bool = False,
+    styles: dict | None = None,
     save_to_history: bool = True,
 ) -> Generator[str, None, None]:
     """Generate a playlist with streaming progress updates.
@@ -240,6 +245,7 @@ def generate_playlist_stream(
                 artists=artists,
                 exclude_artists=exclude_artists,
                 include_untagged=include_untagged,
+                styles=styles,
             )
         except PlexQueryError as e:
             yield emit("error", {"message": f"Plex server error: {e}"})
@@ -428,6 +434,10 @@ def generate_playlist_stream(
                 "genres": genres or [],
                 "decades": decades or [],
                 "include_untagged": include_untagged,
+                "styles": {
+                    genre: rule if isinstance(rule, dict) else rule.model_dump()
+                    for genre, rule in (styles or {}).items()
+                },
                 "artists": artists or [],
                 "exclude_artists": exclude_artists or [],
                 "track_count": track_count,

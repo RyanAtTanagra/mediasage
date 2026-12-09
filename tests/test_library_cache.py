@@ -831,7 +831,7 @@ class TestArtistFilters:
         conn = sqlite3.connect(str(initialized_db))
         conn.executemany(
             library_cache._INSERT_TRACK_SQL,
-            [r + (None, 0, "album", 0, None) for r in rows],
+            [r + (None, 0, "album", 0, None, "[]") for r in rows],
         )
         conn.execute("UPDATE sync_state SET track_count = 5 WHERE id = 1")
         conn.commit()
@@ -943,7 +943,7 @@ class TestHalfStarRatings:
     def test_half_star_minimum(self, initialized_db):
         conn = sqlite3.connect(str(initialized_db))
         rows = [(str(i), f"T{i}", "A", "B", 1, 2000, "[]", rating) for i, rating in enumerate([1, 6, 7, 8, 10])]
-        conn.executemany(library_cache._INSERT_TRACK_SQL, [r + (0, "x", 0, None) for r in rows])
+        conn.executemany(library_cache._INSERT_TRACK_SQL, [r + (0, "x", 0, None, "[]") for r in rows])
         conn.execute("UPDATE sync_state SET track_count = 5 WHERE id = 1")
         conn.commit()
         conn.close()

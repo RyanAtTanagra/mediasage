@@ -167,6 +167,30 @@ class GenreCount(BaseModel):
     count: int | None = None
 
 
+class StyleFilter(BaseModel):
+    """Styles (Plex subgenres) that narrow one selected genre to part of it."""
+
+    styles: list[str] = []
+    include_unstyled: bool = True  # Also keep the genre's tracks whose album has no style
+
+
+# Filter requests key these by genre tag; a genre with no styles picked matches whole
+GenreStyleFilters = dict[str, StyleFilter]
+
+
+class GenreStyles(BaseModel):
+    """The styles found under one genre."""
+
+    styles: list[GenreCount]  # Most tracks first
+    unstyled: int = 0  # Tracks in the genre with no style
+
+
+class GenreStylesResponse(BaseModel):
+    """Styles by genre tag; genres with no styled tracks are left out (and every genre on Jellyfin)."""
+
+    genres: dict[str, GenreStyles] = {}
+
+
 class ArtistCount(BaseModel):
     """Artist with track count."""
 
@@ -201,6 +225,7 @@ class AnalyzePromptResponse(BaseModel):
     suggested_genres: list[str]
     suggested_decades: list[str]
     suggested_artists: list[str] = []  # Artists the prompt names that are in the library
+    suggested_styles: GenreStyleFilters = {}
     available_genres: list[GenreCount]
     available_decades: list[DecadeCount]
     reasoning: str
@@ -235,6 +260,7 @@ class FilterPreviewRequest(BaseModel):
     min_rating: int = Field(0, ge=0, le=10)  # Plex 0-10 scale (half star = 1); 0 = any
     exclude_live: bool = True
     include_untagged: bool = False  # Also match tracks with no genre tag
+    styles: GenreStyleFilters = {}
 
 
 class FilterPreviewResponse(BaseModel):
@@ -267,6 +293,7 @@ class GenerateRequest(BaseModel):
     genres: list[str]
     decades: list[str]
     include_untagged: bool = False  # Also match tracks with no genre tag
+    styles: GenreStyleFilters = {}
     artists: list[str] = []  # Only these artists
     exclude_artists: list[str] = []
     track_count: int = 25
@@ -782,6 +809,7 @@ class AnalyzePromptFiltersResponse(BaseModel):
 
     genres: list[str] = []
     decades: list[str] = []
+    styles: GenreStyleFilters = {}
     reasoning: str = ""
     token_count: int = 0
     estimated_cost: float = 0.0
@@ -825,6 +853,7 @@ class RecommendGenerateRequest(BaseModel):
     genres: list[str] = []
     decades: list[str] = []
     include_untagged: bool = False  # Also match albums with no genre tag
+    styles: GenreStyleFilters = {}
     familiarity_pref: Literal["any", "comfort", "rediscover", "hidden_gems"] = "any"
     max_albums: int = 2500
 
@@ -849,6 +878,7 @@ class AlbumPreviewRequest(BaseModel):
     genres: list[str] = []
     decades: list[str] = []
     include_untagged: bool = False
+    styles: GenreStyleFilters = {}
     max_albums: int = 2500
 
 

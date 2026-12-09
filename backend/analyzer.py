@@ -3,7 +3,7 @@
 from rapidfuzz import fuzz, process
 from unidecode import unidecode
 
-from backend import genre_groups, library_cache
+from backend import genre_groups, genre_styles, library_cache
 from backend.config import get_current_media_client
 from backend.llm_client import get_llm_client
 from backend.models import (
@@ -24,7 +24,7 @@ Return a JSON object with:
 - genres: Array of genre names that match the prompt (e.g., ["Alternative", "Rock", "Indie"])
 - decades: Array of decade strings (e.g., ["1990s", "2000s"])
 - artists: Array of artist names the user explicitly asks for (e.g., "a Radiohead playlist" -> ["Radiohead"]). Leave empty when the prompt only mentions an artist as a style reference ("sounds like Radiohead")
-- reasoning: Brief explanation of why you chose these filters
+{styles_rule}- reasoning: Brief explanation of why you chose these filters
 
 If the user asks for specific artists, leave genres and decades empty unless the prompt also asks for them, so no tracks by those artists are filtered out.
 
@@ -115,8 +115,17 @@ def analyze_prompt(prompt: str) -> AnalyzePromptResponse:
     if genre_groups.is_active() and library_cache.has_cached_tracks():
         groups = genre_groups.snapshot()["groups"]
         genre_choices = [f"{group['name']} ({group['count']})" for group in groups]
+        genre_names = [group["name"] for group in groups]
     else:
         genre_choices = [f"{g.name} ({g.count})" if g.count else g.name for g in available_genres[:30]]
+        genre_names = [g.name for g in available_genres[:30]]
+
+    # Plex styles (subgenres) under those genres, so the AI can narrow a genre
+    styles = genre_styles.catalog()
+    style_lines = genre_styles.choices(styles, genre_names, groups)
+    styles_section = (
+        "\n\nAvailable styles (subgenres) by genre:\n" + "\n".join(style_lines) if style_lines else ""
+    )
 
     # Build prompt with available filter context
     analysis_prompt = f"""User's playlist request: "{prompt}"
@@ -125,12 +134,13 @@ Available genres in their library:
 {', '.join(genre_choices)}
 
 Available decades in their library:
-{', '.join(f"{d.name} ({d.count})" if d.count else d.name for d in available_decades)}
+{', '.join(f"{d.name} ({d.count})" if d.count else d.name for d in available_decades)}{styles_section}
 
-Suggest genres and decades from the available options that best match the user's request."""
+Suggest genres{", styles" if style_lines else ""} and decades from the available options that best match the user's request."""
 
     # Call LLM
-    response = llm_client.analyze(analysis_prompt, PROMPT_ANALYSIS_SYSTEM)
+    system = PROMPT_ANALYSIS_SYSTEM.replace("{styles_rule}", genre_styles.PROMPT_RULE + "\n" if style_lines else "")
+    response = llm_client.analyze(analysis_prompt, system)
 
     # Parse response
     data = llm_client.parse_json_response(response)
@@ -156,6 +166,7 @@ Suggest genres and decades from the available options that best match the user's
         suggested_genres=suggested_genres,
         suggested_decades=suggested_decades,
         suggested_artists=suggested_artists,
+        suggested_styles=genre_styles.pick(styles, data.get("styles"), suggested_genres),
         available_genres=available_genres,
         available_decades=available_decades,
         reasoning=data.get("reasoning", ""),

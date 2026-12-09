@@ -3843,6 +3843,15 @@ body.no-scroll {
     border-left: 2px solid var(--border);
 }
 
+/* Plex styles under a genre */
+.chip-styles .chip {
+    font-size: 0.8rem;
+}
+
+.chip-unstyled {
+    font-style: italic;
+}
+
 .genre-extras {
     display: flex;
     flex-wrap: wrap;

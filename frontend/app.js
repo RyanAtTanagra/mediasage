@@ -92,6 +92,7 @@ const state = {
     availableDecades: [],
     selectedGenres: [],
     includeUntagged: false,    // Also match tracks with no genre tag (smart genre grouping only)
+    selectedStyles: {},        // Genre -> {styles, include_unstyled}: Plex styles narrowing that genre
     selectedDecades: [],
     includedArtists: [],
     excludedArtists: [],
@@ -154,6 +155,7 @@ const state = {
         prompt: '',
         selectedGenres: [],
         includeUntagged: false,
+        selectedStyles: {},
         selectedDecades: [],
         familiarityPref: 'any', // 'any' | 'comfort' | 'rediscover' | 'hidden_gems'
         questions: [],
@@ -173,6 +175,7 @@ const state = {
 
     // Smart genre grouping
     genreGroups: null,         // Last /api/genres/groups response
+    genreStyles: {},           // Last /api/library/styles response: genre -> {styles, unstyled}
     genreView: 'groups',       // 'groups' | 'tags': how the genre filter lists genres when groups exist
 
     // Setup wizard
@@ -210,11 +213,26 @@ function allSelectableGenresSelected(store) {
  * Empty when nothing would be filtered out, which also keeps untagged tracks in.
  */
 function genreFilter(store) {
-    const all = state.availableGenres.length > 0 &&
+    const styles = activeStyles(store);
+    const narrowed = Object.keys(styles).length > 0;
+    const all = !narrowed && state.availableGenres.length > 0 &&
         store.selectedGenres.length === state.availableGenres.length;
-    if (!genreGroupsActive()) return { genres: all ? [] : store.selectedGenres, include_untagged: false };
-    if (all && store.includeUntagged) return { genres: [], include_untagged: false };
-    return { genres: store.selectedGenres, include_untagged: store.includeUntagged };
+    if (!genreGroupsActive()) return { genres: all ? [] : store.selectedGenres, include_untagged: false, styles };
+    if (all && store.includeUntagged) return { genres: [], include_untagged: false, styles };
+    return { genres: store.selectedGenres, include_untagged: store.includeUntagged, styles };
+}
+
+/** The style rules of the selected genres (a rule on a deselected genre has no effect). */
+function activeStyles(store) {
+    const selected = new Set(store.selectedGenres);
+    return Object.fromEntries(Object.entries(store.selectedStyles || {}).filter(([genre]) => selected.has(genre)));
+}
+
+/** Use the AI's style picks for a panel and open the genres they narrow. */
+function applySuggestedStyles(key, styles) {
+    const panel = GENRE_PANELS[key];
+    panel.store.selectedStyles = { ...(styles || {}) };
+    Object.keys(panel.store.selectedStyles).forEach(genre => panel.stylesOpen.add(genre));
 }
 
 function saveGenreSelection(store) {
@@ -234,14 +252,17 @@ function restoreGenreSelection(store) {
     const genres = (saved?.genres || []).filter(name => selectable.has(name));
     store.selectedGenres = genres.length ? genres : [...selectable];
     store.includeUntagged = false;
+    store.selectedStyles = {};
 }
 
+/** Loads the genre groups, and the Plex styles under each genre alongside. */
 async function loadGenreGroups() {
-    try {
-        state.genreGroups = await apiCall('/genres/groups');
-    } catch (e) {
-        state.genreGroups = null;
-    }
+    const [groups, styles] = await Promise.all([
+        apiCall('/genres/groups').catch(() => null),
+        apiCall('/library/styles').catch(() => null),
+    ]);
+    state.genreGroups = groups;
+    state.genreStyles = styles?.genres || {};
     return state.genreGroups;
 }
 
@@ -2468,6 +2489,7 @@ function resetPlaylistState() {
     state.additionalNotes = '';
     state.selectedGenres = [];
     state.includeUntagged = false;
+    state.selectedStyles = {};
     state.selectedDecades = [];
     state.includedArtists = [];
     state.excludedArtists = [];
@@ -3857,13 +3879,18 @@ function toggleSaveModeDropdown() {
 
 // Key of the non-genre section in a panel's `expanded` set; the leading space keeps it from being a group name
 const NON_GENRE_SECTION = ' non-genre';
+// An open genre shows its top styles and those on at least this many tracks; the rest wait behind "more"
+const STYLES_SHOWN = 8;
+const STYLE_MIN_TRACKS = 25;
 const GENRE_PANELS = {
     playlist: {
         store: state, chips: 'genre-chips', toggle: 'genre-toggle-all', counts: true, expanded: new Set(),
+        stylesOpen: new Set(), stylesAll: new Set(),
         changed: () => { updateFilters(); updateFilterPreview(); },
     },
     rec: {
         store: state.rec, chips: 'rec-genre-chips', toggle: 'rec-genre-toggle-all', counts: false, expanded: new Set(),
+        stylesOpen: new Set(), stylesAll: new Set(),
         changed: () => { renderRecFilterChips(); updateRecAlbumPreview(); },
     },
 };
@@ -3877,18 +3904,65 @@ function renderGenrePanel(key) {
     const selected = new Set(store.selectedGenres);
     const trackCounts = new Map(state.availableGenres.map(g => [g.name, g.count]));
     const count = n => (panel.counts && n != null ? `<span class="chip-count">${n}</span>` : '');
-    const chip = name => `
+    const plainChip = name => `
         <button class="chip ${selected.has(name) ? 'selected' : ''}"
                 data-genre="${escapeHtml(name)}"
                 aria-pressed="${selected.has(name)}">
             ${escapeHtml(name)}
             ${count(trackCounts.get(name))}
         </button>`;
+    // A genre with Plex styles gets an arrow that opens them; a genre narrowed to some styles shows as partial
+    const chip = name => {
+        const styles = state.genreStyles?.[name];
+        if (!styles) return plainChip(name);
+        const rule = selected.has(name) ? store.selectedStyles?.[name] : null;
+        const cls = rule ? 'partial' : selected.has(name) ? 'selected' : '';
+        const open = panel.stylesOpen.has(name);
+        const label = escapeHtml(name);
+        return `
+            <span class="chip-group">
+                <button class="chip chip-group-main ${cls}" data-genre="${label}"
+                        aria-pressed="${rule ? 'mixed' : selected.has(name)}">
+                    ${label}
+                    ${count(trackCounts.get(name))}
+                </button><button class="chip chip-expand ${cls}" data-style-open="${label}"
+                        aria-expanded="${open}" aria-label="Show the styles in ${label}">${open ? '&#9652;' : '&#9662;'}</button>
+            </span>
+            ${open ? styleChips(name, styles, rule) : ''}`;
+    };
+    // The styles of one genre, most tracks first; small ones wait behind "more" unless picked
+    const styleChips = (genre, styles, rule) => {
+        const picked = new Set(rule?.styles || []);
+        const showAll = panel.stylesAll.has(genre);
+        const shown = styles.styles.filter((s, i) => showAll || i < STYLES_SHOWN || s.count >= STYLE_MIN_TRACKS || picked.has(s.name));
+        const hidden = styles.styles.length - shown.length;
+        const g = escapeHtml(genre);
+        const styleChip = s => `
+            <button class="chip chip-style ${picked.has(s.name) ? 'selected' : ''}"
+                    data-style="${escapeHtml(s.name)}" data-style-genre="${g}" aria-pressed="${picked.has(s.name)}">
+                ${escapeHtml(s.name)}
+                ${count(s.count)}
+            </button>`;
+        const unstyledOn = !!rule && rule.include_unstyled;
+        let html = shown.map(styleChip).join('');
+        if (hidden > 0 || showAll) {
+            html += `<button class="genre-extras-toggle" data-style-more="${g}">
+                ${showAll ? 'Fewer styles' : `${hidden} more`}</button>`;
+        }
+        if (styles.unstyled) {
+            html += `<button class="chip chip-style chip-unstyled ${unstyledOn ? 'selected' : ''}" data-no-style="${g}"
+                    aria-pressed="${unstyledOn}" title="Tracks in ${g} whose album has no style">No style ${count(styles.unstyled)}</button>`;
+        }
+        return `<div class="chip-group-members chip-styles" role="group" aria-label="Styles in ${g}">${html}</div>`;
+    };
 
-    // Remember which control had focus so it can be restored after the re-render
+    // Remember which control had focus (by its data attributes) so it can be restored after the re-render
     const focused = container.contains(document.activeElement) ? document.activeElement : null;
-    const focusKey = focused && ['genre', 'group', 'expand', 'genreView', 'untagged'].find(k => k in focused.dataset);
-    const focusValue = focusKey && focused.dataset[focusKey];
+    const focusSelector = focused && Object.keys(focused.dataset).length
+        ? Object.entries(focused.dataset)
+            .map(([k, v]) => `[data-${k.replace(/[A-Z]/g, c => '-' + c.toLowerCase())}="${CSS.escape(v)}"]`)
+            .join('')
+        : null;
 
     if (!genreGroupsActive()) {
         container.innerHTML = state.availableGenres.map(g => chip(g.name)).join('');
@@ -3938,15 +4012,12 @@ function renderGenrePanel(key) {
         }
         html += '</div>';
         if (open && nonGenre.length) {
-            html += `<div class="chip-group-members" role="group" aria-label="Non-genre tags">${nonGenre.map(chip).join('')}</div>`;
+            html += `<div class="chip-group-members" role="group" aria-label="Non-genre tags">${nonGenre.map(plainChip).join('')}</div>`;
         }
         container.innerHTML = html;
     }
 
-    if (focusKey) {
-        const attr = focusKey === 'genreView' ? 'genre-view' : focusKey;
-        container.querySelector(`[data-${attr}="${CSS.escape(focusValue)}"]`)?.focus();
-    }
+    if (focusSelector) container.querySelector(focusSelector)?.focus();
 
     const toggle = document.getElementById(panel.toggle);
     if (toggle) {
@@ -3973,22 +4044,56 @@ function handleGenrePanelClick(key, e) {
         renderGenrePanel(key);
         return;
     }
+    if ('styleOpen' in data) {
+        if (!panel.stylesOpen.delete(data.styleOpen)) panel.stylesOpen.add(data.styleOpen);
+        renderGenrePanel(key);
+        return;
+    }
+    if ('styleMore' in data) {
+        if (!panel.stylesAll.delete(data.styleMore)) panel.stylesAll.add(data.styleMore);
+        renderGenrePanel(key);
+        return;
+    }
 
     // Selections are always raw tags; a group chip toggles all the tags in it
     const selected = new Set(store.selectedGenres);
-    if ('genre' in data) {
+    const styles = { ...(store.selectedStyles || {}) };
+    if ('style' in data || 'noStyle' in data) {
+        // Picking a style narrows its genre (selecting the genre if needed). The first style picked turns
+        // "No style" on, so unstyled albums stay in until it's unchecked; nothing picked = the whole genre.
+        const genre = 'style' in data ? data.styleGenre : data.noStyle;
+        const rule = styles[genre] && selected.has(genre)
+            ? { ...styles[genre], styles: [...styles[genre].styles] }
+            : { styles: [], include_unstyled: 'style' in data };
+        if ('style' in data) {
+            const i = rule.styles.indexOf(data.style);
+            if (i >= 0) rule.styles.splice(i, 1); else rule.styles.push(data.style);
+            if (!rule.styles.length) rule.include_unstyled = false;
+        } else {
+            rule.include_unstyled = !(styles[genre] && selected.has(genre) && rule.include_unstyled);
+        }
+        if (rule.styles.length || rule.include_unstyled) {
+            styles[genre] = rule;
+            selected.add(genre);
+        } else {
+            delete styles[genre];
+        }
+    } else if ('genre' in data) {
         if (!selected.delete(data.genre)) selected.add(data.genre);
+        delete styles[data.genre];
     } else if ('group' in data) {
         const available = new Set(state.availableGenres.map(g => g.name));
         const group = state.genreGroups.groups.find(g => g.name === data.group);
         const members = group.genres.filter(name => available.has(name));
         const allOn = members.every(name => selected.has(name));
         members.forEach(name => (allOn ? selected.delete(name) : selected.add(name)));
+        if (allOn) members.forEach(name => delete styles[name]);
     } else if ('untagged' in data) {
         store.includeUntagged = !store.includeUntagged;
     } else {
         return;
     }
+    store.selectedStyles = styles;
     store.selectedGenres = [...selected];
     saveGenreSelection(store);
     panel.changed();
@@ -4002,7 +4107,13 @@ function setupGenrePanel(key) {
         const store = panel.store;
         const selectable = new Set(selectableGenres());
         const extras = store.selectedGenres.filter(name => !selectable.has(name));
-        store.selectedGenres = allSelectableGenresSelected(store) ? extras : [...extras, ...selectable];
+        if (allSelectableGenresSelected(store)) {
+            store.selectedGenres = extras;
+            store.selectedStyles = Object.fromEntries(
+                Object.entries(store.selectedStyles || {}).filter(([genre]) => !selectable.has(genre)));
+        } else {
+            store.selectedGenres = [...extras, ...selectable];
+        }
         saveGenreSelection(store);
         panel.changed();
     });
@@ -5046,6 +5157,7 @@ async function handleRefineNext() {
         state.rec.setupUsage.filters = { tokens: filterData.token_count || 0, cost: filterData.estimated_cost || 0 };
         state.rec.selectedGenres = filterData.genres || [];
         state.rec.includeUntagged = false;
+        applySuggestedStyles('rec', filterData.styles);
         state.rec.selectedDecades = filterData.decades || [];
         if (infoBanner) infoBanner.classList.remove('hidden');
     } else {
@@ -5136,6 +5248,7 @@ async function handlePlaylistRefineNext() {
         state.availableDecades = response.available_decades;
         state.selectedGenres = response.suggested_genres;
         state.includeUntagged = false;
+        applySuggestedStyles('playlist', response.suggested_styles);
         state.selectedDecades = response.suggested_decades;
         state.includedArtists = response.suggested_artists || [];
         state.excludedArtists = [];
@@ -5569,6 +5682,7 @@ function resetRecState() {
     state.rec.loading = false;
     state.rec.selectedGenres = [];
     state.rec.includeUntagged = false;
+    state.rec.selectedStyles = {};
     state.rec.selectedDecades = [];
     state.rec.questions = [];
     state.rec.answers = [];

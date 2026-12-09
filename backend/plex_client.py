@@ -321,7 +321,10 @@ class PlexClient(BaseMediaClient):
             start += size
 
     def fetch_metadata(self, rating_keys: list[str]) -> dict[str, dict[str, Any]]:
-        """year + genres for albums/artists by rating key, batched (keys Plex no longer has are left out)."""
+        """year, genres and styles for albums/artists by rating key, batched (keys Plex no longer has are left out).
+
+        Styles are Plex's subgenres ("Post-Rock" under "Pop/Rock"); only albums' styles are used.
+        """
         if not self._server:
             raise RuntimeError(self._error or "Plex not connected")
         out: dict[str, dict[str, Any]] = {}
@@ -337,6 +340,7 @@ class PlexClient(BaseMediaClient):
                 out[str(el.attrib.get("ratingKey"))] = {
                     "year": int(year) if year and year.isdigit() else None,
                     "genres": [g.attrib.get("tag") for g in el if g.tag == "Genre" and g.attrib.get("tag")],
+                    "styles": [g.attrib.get("tag") for g in el if g.tag == "Style" and g.attrib.get("tag")],
                 }
         return out
 

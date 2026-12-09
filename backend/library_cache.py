@@ -13,6 +13,7 @@ import secrets
 import sqlite3
 import threading
 import time
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
@@ -60,6 +61,9 @@ class SyncCancelled(Exception):
 # Track if schema has been initialized
 _schema_initialized = False
 _schema_lock = threading.Lock()
+
+
+StyleRules = dict[str, Any]  # genre -> {"styles": [...], "include_unstyled": bool} (models.StyleFilter)
 
 
 def _is_live_version(title: str, album: str) -> bool:
@@ -113,6 +117,7 @@ def init_schema(conn: sqlite3.Connection) -> bool:
             duration_ms INTEGER,
             year INTEGER,
             genres TEXT,
+            styles TEXT,
             user_rating INTEGER,
             is_live BOOLEAN,
             parent_rating_key TEXT,
@@ -211,6 +216,14 @@ def init_schema(conn: sqlite3.Connection) -> bool:
     except sqlite3.OperationalError:
         pass  # Column already exists
 
+    # Migration: album styles (Plex subgenres), filled by the next sync
+    try:
+        conn.execute("ALTER TABLE tracks ADD COLUMN styles TEXT")
+        migrated = True
+        logger.info("Migration applied: added styles column")
+    except sqlite3.OperationalError:
+        pass  # Column already exists
+
     # Migration: add subtitle column to results table
     try:
         conn.execute("ALTER TABLE results ADD COLUMN subtitle TEXT")
@@ -256,7 +269,8 @@ _migration_applied = False
 # Bump when sync starts storing different data, so existing caches re-sync on upgrade.
 # 2: Plex genres combine album, artist and track genres (album only before)
 # 3: genre strings holding several genres ("Rock; Pop") are split into separate tags
-CACHE_VERSION = 3
+# 4: Plex album styles (subgenres) are stored
+CACHE_VERSION = 4
 
 
 def ensure_db_initialized() -> sqlite3.Connection:
@@ -398,12 +412,14 @@ def get_tracks_by_filters(
     artists: list[str] | None = None,
     exclude_artists: list[str] | None = None,
     include_untagged: bool = False,
+    styles: StyleRules | None = None,
 ) -> list[dict[str, Any]]:
     """Get tracks from cache matching filter criteria.
 
     Args:
         genres: List of genre names to include (OR matching)
         include_untagged: Also include tracks with no genre tag (see genre_filter)
+        styles: Styles that narrow some of the genres (see genre_filter)
         decades: List of decades like "1990s" (OR matching)
         min_rating: Minimum user rating (0-10, 0 = no filter)
         exclude_live: Whether to exclude live recordings
@@ -448,7 +464,7 @@ def get_tracks_by_filters(
 
         # Only apply SQL LIMIT when no genre filter (genre filtering happens in Python)
         # If genres are specified, we need all matching tracks first, then filter, then sample
-        genre_match = genre_filter(genres, include_untagged)
+        genre_match = genre_filter(genres, include_untagged, styles)
         if limit > 0 and not genre_match:
             query += " ORDER BY RANDOM() LIMIT ?"
             params.append(limit)
@@ -458,14 +474,11 @@ def get_tracks_by_filters(
 
         for row in rows:
             track = dict(row)
-            # Parse genres JSON
-            if track["genres"]:
-                track["genres"] = json.loads(track["genres"])
-            else:
-                track["genres"] = []
+            track["genres"] = _json_list(track["genres"])
+            track["styles"] = _json_list(track["styles"])
 
             # Genre filtering in Python (JSON field doesn't support SQL IN)
-            if genre_match and not genre_match(track["genres"]):
+            if genre_match and not genre_match(track["genres"], track["styles"]):
                 continue
 
             tracks.append(track)
@@ -547,8 +560,8 @@ def library_id_of(media_client: Any) -> str | None:
 _INSERT_TRACK_SQL = (
     "INSERT OR REPLACE INTO tracks "
     "(rating_key, title, artist, album, duration_ms, year, genres, "
-    "user_rating, is_live, parent_rating_key, view_count, last_viewed_at) "
-    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    "user_rating, is_live, parent_rating_key, view_count, last_viewed_at, styles) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 )
 
 
@@ -572,21 +585,55 @@ def _merge_genres(*genre_lists: list[str]) -> list[str]:
     return list(merged.values())
 
 
-def genre_filter(genres: list[str] | None, include_untagged: bool = False) -> Callable[[list[str]], bool] | None:
-    """A test for a track's genre tags, or None when genres aren't being filtered.
+def _style_rules(styles: StyleRules | None) -> dict[str, tuple[set[str], bool]]:
+    """Lowercased genre -> (lowercased styles, include_unstyled), for the genres being narrowed.
+
+    A rule with no styles and include_unstyled keeps only the genre's unstyled tracks; one with neither
+    narrows nothing and is dropped.
+    """
+    rules = {}
+    for genre, rule in (styles or {}).items():
+        if not isinstance(rule, dict):
+            rule = rule.model_dump()
+        picked = {s.lower() for s in rule.get("styles") or []}
+        unstyled = bool(rule.get("include_unstyled", True))
+        if picked or unstyled:
+            rules[genre.lower()] = (picked, unstyled)
+    return rules
+
+
+def genre_filter(
+    genres: list[str] | None, include_untagged: bool = False, styles: StyleRules | None = None
+) -> Callable[..., bool] | None:
+    """A test for a track's genre tags (and album styles), or None when genres aren't being filtered.
 
     A track passes if it has any of `genres` (case-insensitive), or has no tags and include_untagged is set.
+    `styles` narrows a genre to some of its styles: a track passes through that genre only if it has one of
+    them, or has no styles at all and the genre's include_unstyled is set. Genres not in `styles` match whole.
     """
     if not genres and not include_untagged:
         return None
     wanted = {g.lower() for g in genres or []}
+    rules = _style_rules(styles)
 
-    def matches(track_genres: list[str]) -> bool:
+    def matches(track_genres: list[str], track_styles: list[str] | None = None) -> bool:
         if not track_genres:
             return include_untagged
-        return any(g.lower() in wanted for g in track_genres)
+        have = {s.lower() for s in track_styles or []}
+        for genre in track_genres:
+            genre = genre.lower()
+            if genre not in wanted:
+                continue
+            rule = rules.get(genre)
+            if rule is None or (have & rule[0] if have else rule[1]):
+                return True
+        return False
 
     return matches
+
+
+def _json_list(value: str | None) -> list[str]:
+    return json.loads(value) if value else []
 
 
 def _track_genre_tags(raw: dict[str, Any]) -> list[str]:
@@ -622,6 +669,7 @@ def _plex_track_row(
         artist_genres.get(str(raw.get("grandparentRatingKey") or ""), []),
         _track_genre_tags(raw),
     )
+    styles = _merge_genres(album_data.get("styles", []))
     last_viewed_at = raw.get("lastViewedAt")
     return (
         str(raw.get("ratingKey")),
@@ -636,6 +684,7 @@ def _plex_track_row(
         parent_key,
         raw.get("viewCount") or 0,
         last_viewed_at.isoformat() if last_viewed_at else None,
+        json.dumps(styles),
     )
 
 
@@ -655,6 +704,7 @@ def _jellyfin_track_row(row: dict[str, Any]) -> tuple:
         row["album_key"],
         row["view_count"],
         row["last_viewed_at"],
+        "[]",  # Jellyfin has no separate styles
     )
 
 
@@ -971,12 +1021,14 @@ def count_tracks_by_filters(
     artists: list[str] | None = None,
     exclude_artists: list[str] | None = None,
     include_untagged: bool = False,
+    styles: StyleRules | None = None,
 ) -> int:
     """Count tracks matching filter criteria without fetching full data.
 
     Args:
         genres: List of genre names to include (OR matching)
         include_untagged: Also count tracks with no genre tag (see genre_filter)
+        styles: Styles that narrow some of the genres (see genre_filter)
         decades: List of decades like "1990s" (OR matching)
         min_rating: Minimum user rating (0-10, 0 = no filter)
         exclude_live: Whether to exclude live recordings
@@ -1020,17 +1072,17 @@ def count_tracks_by_filters(
         where_clause = " AND ".join(conditions) if conditions else "1=1"
 
         # No genre filter - use simple count query
-        genre_match = genre_filter(genres, include_untagged)
+        genre_match = genre_filter(genres, include_untagged, styles)
         if not genre_match:
             query = f"SELECT COUNT(*) FROM tracks WHERE {where_clause}"
             count = conn.execute(query, params).fetchone()[0]
             return count
 
         # Genre filter - need to check JSON field, so fetch and filter in Python
-        query = f"SELECT genres FROM tracks WHERE {where_clause}"
+        query = f"SELECT genres, styles FROM tracks WHERE {where_clause}"
         rows = conn.execute(query, params).fetchall()
 
-        return sum(1 for row in rows if genre_match(json.loads(row["genres"] or "[]")))
+        return sum(1 for row in rows if genre_match(_json_list(row["genres"]), _json_list(row["styles"])))
     finally:
         conn.close()
 
@@ -1115,6 +1167,7 @@ def get_album_candidates(
     decades: list[str] | None = None,
     exclude_live: bool = True,
     include_untagged: bool = False,
+    styles: StyleRules | None = None,
 ) -> list[dict[str, Any]]:
     """Get album candidates aggregated from cached tracks.
 
@@ -1126,6 +1179,7 @@ def get_album_candidates(
         decades: Optional decade filter (OR matching, e.g. "1990s")
         exclude_live: Exclude live recordings (default True)
         include_untagged: Also include albums with no genre tag (see genre_filter)
+        styles: Styles that narrow some of the genres (see genre_filter)
 
     Returns:
         List of album dicts with parent_rating_key, album, album_artist,
@@ -1153,7 +1207,7 @@ def get_album_candidates(
 
         where_clause = " AND ".join(conditions)
         query = (
-            f"SELECT rating_key, title, artist, album, year, genres, parent_rating_key "
+            f"SELECT rating_key, title, artist, album, year, genres, styles, parent_rating_key "
             f"FROM tracks WHERE {where_clause} "
             f"ORDER BY parent_rating_key, rating_key"
         )
@@ -1185,6 +1239,7 @@ def get_album_candidates(
                     "track_count": 0,
                     "track_rating_keys": [],
                     "_genre_set": set(),
+                    "_styles": set(),
                 }
 
             album = albums[prk]
@@ -1194,15 +1249,17 @@ def get_album_candidates(
                 if g not in album["_genre_set"]:
                     album["_genre_set"].add(g)
                     album["genres"].append(g)
+            album["_styles"].update(_json_list(row["styles"]))
 
         # Apply genre filter in Python (genres stored as JSON)
         result = []
-        genre_match = genre_filter(genres, include_untagged)
+        genre_match = genre_filter(genres, include_untagged, styles)
         for album in albums.values():
-            # Remove internal tracking set
+            # Remove internal tracking sets
             del album["_genre_set"]
+            album_styles = album.pop("_styles")
 
-            if genre_match and not genre_match(album["genres"]):
+            if genre_match and not genre_match(album["genres"], album_styles):
                 continue
 
             result.append(album)
@@ -1254,6 +1311,41 @@ def get_cached_genre_decade_stats() -> dict[str, list[dict[str, Any]]]:
         return {"genres": genres, "decades": decades}
     finally:
         conn.close()
+
+
+def get_genre_styles() -> dict[str, dict[str, Any]]:
+    """The styles found under each genre, from the cache.
+
+    A track's styles count under each of its genres. Only genres with at least one styled track are listed.
+
+    Returns:
+        genre -> {"styles": [{"name", "count"}, ...] most tracks first, "unstyled": tracks with no style}
+    """
+    conn = ensure_db_initialized()
+    try:
+        rows = conn.execute("SELECT genres, styles FROM tracks").fetchall()
+    finally:
+        conn.close()
+
+    styled: dict[str, Counter] = defaultdict(Counter)
+    unstyled: Counter = Counter()
+    for row in rows:
+        track_styles = _json_list(row["styles"])
+        for genre in _json_list(row["genres"]):
+            if track_styles:
+                styled[genre].update(track_styles)
+            else:
+                unstyled[genre] += 1
+    return {
+        genre: {
+            "styles": [
+                {"name": name, "count": count}
+                for name, count in sorted(counts.items(), key=lambda item: (-item[1], item[0].lower()))
+            ],
+            "unstyled": unstyled[genre],
+        }
+        for genre, counts in sorted(styled.items())
+    }
 
 
 def get_album_familiarity(

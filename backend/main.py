@@ -51,6 +51,8 @@ from backend.models import (
     GenerateRequest,
     GenreGroupsResponse,
     GenreCount,
+    GenreStyleFilters,
+    GenreStylesResponse,
     HealthResponse,
     LibraryCacheStatusResponse,
     LibraryStatsResponse,
@@ -95,7 +97,7 @@ from backend.models import (
 )
 from backend.plex_client import PlexClient as PlexClientInstance, get_plex_client, init_plex_client
 from backend.jellyfin_client import JellyfinClient, get_jellyfin_client, init_jellyfin_client
-from backend import genre_groups, library_cache, scheduler
+from backend import genre_groups, genre_styles, library_cache, scheduler
 from backend.model_catalog import CATALOG_BY_ID, MODEL_CATALOG
 from backend.llm_client import (
     TOKENS_PER_ALBUM,
@@ -896,6 +898,14 @@ async def get_library_stats_cached() -> LibraryStatsResponse:
     )
 
 
+@app.get("/api/library/styles", response_model=GenreStylesResponse)
+async def get_library_styles() -> GenreStylesResponse:
+    """Styles (Plex subgenres) under each genre, from the cache."""
+    if not library_cache.has_cached_tracks():
+        return GenreStylesResponse()
+    return GenreStylesResponse(genres=await asyncio.to_thread(library_cache.get_genre_styles))
+
+
 @app.get("/api/library/artists", response_model=list[ArtistCount])
 async def search_library_artists(q: str = Query("", description="Part of an artist name")) -> list[ArtistCount]:
     """Artists in the synced library matching q, most tracks first (for the artist filter)."""
@@ -991,6 +1001,7 @@ async def preview_filters(request: FilterPreviewRequest) -> FilterPreviewRespons
             artists=request.artists,
             exclude_artists=request.exclude_artists,
             include_untagged=request.include_untagged,
+            styles=request.styles,
         )
 
     if matching_tracks < 0:
@@ -1090,6 +1101,7 @@ async def generate_playlist_sse(request: GenerateRequest) -> StreamingResponse:
             genres=request.genres,
             decades=request.decades,
             include_untagged=request.include_untagged,
+            styles=request.styles,
             track_count=request.track_count,
             exclude_live=request.exclude_live,
             min_rating=request.min_rating,
@@ -1305,12 +1317,17 @@ async def recommend_albums_preview(
 async def recommend_albums_preview_post(request: AlbumPreviewRequest) -> AlbumPreviewResponse:
     """The same preview with the filters in the body: a long genre selection doesn't fit in a URL."""
     return await _album_preview(
-        request.genres or None, request.decades or None, request.max_albums, request.include_untagged
+        request.genres or None, request.decades or None, request.max_albums, request.include_untagged,
+        request.styles,
     )
 
 
 async def _album_preview(
-    genre_list: list[str] | None, decade_list: list[str] | None, max_albums: int, include_untagged: bool = False
+    genre_list: list[str] | None,
+    decade_list: list[str] | None,
+    max_albums: int,
+    include_untagged: bool = False,
+    styles: GenreStyleFilters | None = None,
 ) -> AlbumPreviewResponse:
     # Get album count from cache
     if library_cache.has_cached_tracks():
@@ -1319,6 +1336,7 @@ async def _album_preview(
             genres=genre_list,
             decades=decade_list,
             include_untagged=include_untagged,
+            styles=styles,
         )
         matching_albums = len(candidates)
     else:
@@ -1375,11 +1393,14 @@ async def recommend_analyze_prompt(request: AnalyzePromptFiltersRequest) -> Anal
         groups = None
         if await asyncio.to_thread(genre_groups.is_active):
             groups = (await asyncio.to_thread(genre_groups.snapshot))["groups"]
+        genre_names = [group["name"] for group in groups] if groups is not None else request.genres
+        styles = await asyncio.to_thread(genre_styles.catalog)
         result = await asyncio.to_thread(
             pipeline.analyze_prompt_filters,
             request.prompt,
-            [group["name"] for group in groups] if groups is not None else request.genres,
+            genre_names,
             request.decades,
+            genre_styles.choices(styles, genre_names, groups),
         )
         if groups is not None:
             available = set(request.genres)
@@ -1387,6 +1408,7 @@ async def recommend_analyze_prompt(request: AnalyzePromptFiltersRequest) -> Anal
         return AnalyzePromptFiltersResponse(
             genres=result["genres"],
             decades=result["decades"],
+            styles=genre_styles.pick(styles, result.get("styles"), result["genres"]),
             reasoning=result["reasoning"],
             token_count=result["token_count"],
             estimated_cost=result["estimated_cost"],
@@ -1512,6 +1534,7 @@ async def recommend_generate(request: RecommendGenerateRequest, raw_request: Req
             genres=genre_list if request.mode == "library" else None,
             decades=decade_list if request.mode == "library" else None,
             include_untagged=request.include_untagged and request.mode == "library",
+            styles=request.styles if request.mode == "library" else None,
         )
 
         if request.mode == "library" and not candidates_raw:

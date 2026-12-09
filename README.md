@@ -112,6 +112,10 @@ Real-time track counts show exactly how your filters narrow results. Your last g
 
 Genre tags that hold several genres in one string ("Rock; Pop") are split on `;` and `,` when the library is synced.
 
+### Styles (Plex)
+
+Plex keeps broad genres ("Pop/Rock") apart from their subgenres, which it calls styles ("Post-Rock", "Dream Pop"). A genre with styles gets an arrow in the genre filter that lists them, most tracks first. Picking styles narrows that genre to them; **No style** (checked by default once a style is picked) keeps the genre's albums that Plex has no styles for. The AI's filter suggestions can pick styles too. Styles come from albums and are read when the library is synced. Jellyfin has no separate styles.
+
 ### Smart Genre Grouping
 
 Libraries tagged from several sources can end up with hundreds of genre tags: "Hip-Hop", "Hip Hop" and "Rap/Hip-Hop" side by side, plus things that aren't genres at all ("seen live", "melancholy"). Turn on **Settings → Smart Genre Grouping** and your AI provider sorts the tags into a short list of groups.
@@ -555,6 +559,7 @@ Interactive documentation available at `/docs` when running.
 | `/api/playlist` | POST | Save playlist to Plex or Jellyfin |
 | `/api/playlist/update` | POST | Replace or append to a playlist |
 | `/api/recommend/albums/preview` | GET/POST | Preview album candidates for filters |
+| `/api/library/styles` | GET | Plex styles under each genre, with track counts |
 | `/api/genres/groups` | GET | Smart genre groups, non-genre tags, untagged count, last run and cost estimate |
 | `/api/genres/groups/regenerate` | POST | Regroup every genre tag from scratch |
 | `/api/recommend/analyze-prompt` | POST | Analyze prompt for genre/decade filters |
