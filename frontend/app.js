@@ -228,11 +228,9 @@ function activeStyles(store) {
     return Object.fromEntries(Object.entries(store.selectedStyles || {}).filter(([genre]) => selected.has(genre)));
 }
 
-/** Use the AI's style picks for a panel and open the genres they narrow. */
+/** Use the AI's style picks for a panel (the genres they narrow show as partial, still collapsed). */
 function applySuggestedStyles(key, styles) {
-    const panel = GENRE_PANELS[key];
-    panel.store.selectedStyles = { ...(styles || {}) };
-    Object.keys(panel.store.selectedStyles).forEach(genre => panel.stylesOpen.add(genre));
+    GENRE_PANELS[key].store.selectedStyles = { ...(styles || {}) };
 }
 
 function saveGenreSelection(store) {
