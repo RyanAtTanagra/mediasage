@@ -3917,6 +3917,7 @@ function renderGenrePanel(key) {
         if (!styles) return plainChip(name);
         const rule = selected.has(name) ? store.selectedStyles?.[name] : null;
         const cls = rule ? 'partial' : selected.has(name) ? 'selected' : '';
+        // A whole selected genre shows all its styles on, like a checkbox tree
         const open = panel.stylesOpen.has(name);
         const label = escapeHtml(name);
         return `
@@ -3928,11 +3929,11 @@ function renderGenrePanel(key) {
                 </button><button class="chip chip-expand ${cls}" data-style-open="${label}"
                         aria-expanded="${open}" aria-label="Show the styles in ${label}">${open ? '&#9652;' : '&#9662;'}</button>
             </span>
-            ${open ? styleChips(name, styles, rule) : ''}`;
+            ${open ? styleChips(name, styles, rule, selected.has(name)) : ''}`;
     };
     // The styles of one genre, most tracks first; small ones wait behind "more" unless picked
-    const styleChips = (genre, styles, rule) => {
-        const picked = new Set(rule?.styles || []);
+    const styleChips = (genre, styles, rule, genreOn) => {
+        const picked = new Set(rule ? rule.styles : genreOn ? styles.styles.map(s => s.name) : []);
         const showAll = panel.stylesAll.has(genre);
         const shown = styles.styles.filter((s, i) => showAll || i < STYLES_SHOWN || s.count >= STYLE_MIN_TRACKS || picked.has(s.name));
         const hidden = styles.styles.length - shown.length;
@@ -3943,7 +3944,7 @@ function renderGenrePanel(key) {
                 ${escapeHtml(s.name)}
                 ${count(s.count)}
             </button>`;
-        const unstyledOn = !!rule && rule.include_unstyled;
+        const unstyledOn = rule ? rule.include_unstyled : genreOn;
         let html = shown.map(styleChip).join('');
         if (hidden > 0 || showAll) {
             html += `<button class="genre-extras-toggle" data-style-more="${g}">
@@ -4059,24 +4060,30 @@ function handleGenrePanelClick(key, e) {
     const selected = new Set(store.selectedGenres);
     const styles = { ...(store.selectedStyles || {}) };
     if ('style' in data || 'noStyle' in data) {
-        // Picking a style narrows its genre (selecting the genre if needed). The first style picked turns
-        // "No style" on, so unstyled albums stay in until it's unchecked; nothing picked = the whole genre.
+        // A checkbox tree: a whole selected genre has every style on, and unchecking one narrows the genre.
+        // On a deselected genre, the first style picked also turns "No style" on, so unstyled albums stay
+        // in until it's unchecked. Everything on = the whole genre again; everything off = genre deselected.
         const genre = 'style' in data ? data.styleGenre : data.noStyle;
-        const rule = styles[genre] && selected.has(genre)
-            ? { ...styles[genre], styles: [...styles[genre].styles] }
-            : { styles: [], include_unstyled: 'style' in data };
+        const info = state.genreStyles[genre] || { styles: [], unstyled: 0 };
+        const all = info.styles.map(st => st.name);
+        let rule;
+        if (!selected.has(genre)) rule = { styles: [], include_unstyled: 'style' in data };
+        else if (styles[genre]) rule = { ...styles[genre], styles: [...styles[genre].styles] };
+        else rule = { styles: [...all], include_unstyled: true };
         if ('style' in data) {
             const i = rule.styles.indexOf(data.style);
             if (i >= 0) rule.styles.splice(i, 1); else rule.styles.push(data.style);
-            if (!rule.styles.length) rule.include_unstyled = false;
         } else {
-            rule.include_unstyled = !(styles[genre] && selected.has(genre) && rule.include_unstyled);
+            rule.include_unstyled = !rule.include_unstyled;
         }
-        if (rule.styles.length || rule.include_unstyled) {
-            styles[genre] = rule;
-            selected.add(genre);
+        const whole = all.every(name => rule.styles.includes(name)) && (rule.include_unstyled || !info.unstyled);
+        const none = !rule.styles.length && (!rule.include_unstyled || !info.unstyled);
+        delete styles[genre];
+        if (none) {
+            selected.delete(genre);
         } else {
-            delete styles[genre];
+            if (!whole) styles[genre] = rule;
+            selected.add(genre);
         }
     } else if ('genre' in data) {
         if (!selected.delete(data.genre)) selected.add(data.genre);

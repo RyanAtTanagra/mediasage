@@ -114,7 +114,7 @@ Genre tags that hold several genres in one string ("Rock; Pop") are split on `;`
 
 ### Styles (Plex)
 
-Plex keeps broad genres ("Pop/Rock") apart from their subgenres, which it calls styles ("Post-Rock", "Dream Pop"). A genre with styles gets an arrow in the genre filter that lists them, most tracks first. Picking styles narrows that genre to them; **No style** (checked by default once a style is picked) keeps the genre's albums that Plex has no styles for. The AI's filter suggestions can pick styles too. Styles come from albums and are read when the library is synced. Jellyfin has no separate styles.
+Plex keeps broad genres ("Pop/Rock") apart from their subgenres, which it calls styles ("Post-Rock", "Dream Pop"). A genre with styles gets an arrow in the genre filter that lists them, most tracks first. They work like a checkbox tree: a selected genre has all its styles on, and unchecking some narrows the genre to the rest. On a deselected genre, picking a style selects just that style, plus **No style**: the genre's albums that Plex has no styles for, until you uncheck it. The AI's filter suggestions can pick styles too. Styles come from albums and are read when the library is synced. Jellyfin has no separate styles.
 
 ### Smart Genre Grouping
 
